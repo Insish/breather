@@ -42,8 +42,8 @@ class SettingsWindow(QDialog):
 
         settings = load_settings()
         self.fields = {}
-        self.add_field(0, "Work interval", "work_minutes", settings, "min")
-        self.add_field(1, "Break duration", "break_minutes", settings, "min")
+        self.add_field(0, "Work interval", "work_seconds", settings, "sec")
+        self.add_field(1, "Break duration", "break_seconds", settings, "sec")
         self.add_field(2, "Idle time", "idle_seconds", settings, "sec")
         self.add_field(3, "Screen dimming", "dim_percent", settings, "%")
 
@@ -62,7 +62,8 @@ class SettingsWindow(QDialog):
         field.setValue(value)
         field.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
         field.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        field.setFixedSize(self.fontMetrics().horizontalAdvance("000") + 22, size)
+        digits = max(3, len(str(maximum)))
+        field.setFixedSize(self.fontMetrics().horizontalAdvance("0" * digits) + 22, size)
         field.setAccessibleName(f"{name} ({unit})")
 
         minus = step_button("−", f"Decrease {name.lower()}", field.stepDown, size)

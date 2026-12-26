@@ -5,14 +5,14 @@ from tempfile import NamedTemporaryFile
 
 config_file = Path.home() / ".config" / "breather" / "settings.json"
 default_settings = {
-    "work_minutes": 40,
-    "break_minutes": 3,
+    "work_seconds": 2400,
+    "break_seconds": 180,
     "idle_seconds": 2,
     "dim_percent": 60,
 }
 limits = {
-    "work_minutes": (1, 180),
-    "break_minutes": (1, 60),
+    "work_seconds": (1, 10_800),
+    "break_seconds": (1, 3600),
     "idle_seconds": (1, 60),
     "dim_percent": (0, 100),
 }
@@ -47,6 +47,14 @@ def load_settings():
         return settings
 
     if isinstance(content, dict):
+        for seconds_key, minutes_key in (
+            ("work_seconds", "work_minutes"),
+            ("break_seconds", "break_minutes"),
+        ):
+            minutes = content.get(minutes_key)
+            if seconds_key not in content and type(minutes) is int:
+                content[seconds_key] = minutes * 60
+
         for key, (minimum, maximum) in limits.items():
             value = content.get(key)
             if type(value) is int and minimum <= value <= maximum:

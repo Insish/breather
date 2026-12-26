@@ -52,23 +52,23 @@ def create_break_window(screen):
 
 
 def start_work():
-    work_minutes = load_settings()["work_minutes"]
-    QTimer.singleShot(work_minutes * 60_000, Qt.TimerType.PreciseTimer, show_reminder)
+    work_seconds = load_settings()["work_seconds"]
+    QTimer.singleShot(work_seconds * 1000, Qt.TimerType.PreciseTimer, show_reminder)
 
 
 def show_reminder():
     global seconds_left, settings
     settings = load_settings()
-    seconds_left = settings["break_minutes"] * 60
+    seconds_left = settings["break_seconds"]
     for screen in app.screens():
         break_windows.append(create_break_window(screen))
-    QTimer.singleShot(1000, Qt.TimerType.PreciseTimer, check_idle)
+    idle_timer.start(1000)
 
 
 def check_idle():
     try:
         if idle_milliseconds() < settings["idle_seconds"] * 1000:
-            QTimer.singleShot(250, check_idle)
+            idle_timer.start(250)
             return
     except OSError as error:
         print(f"{error}. Starting break without idle detection.", file=sys.stderr)
@@ -77,6 +77,9 @@ def check_idle():
 
 
 def finish_break():
+    if not break_windows:
+        return
+    idle_timer.stop()
     break_timer.stop()
     for window, _ in break_windows:
         window.close()
@@ -104,13 +107,25 @@ def show_settings():
     settings_window.activateWindow()
 
 
-def handle_launch(server):
+def handle_command(client):
+    command = bytes(client.read(1))
+    if command == b"s":
+        show_settings()
+    elif command == b"x":
+        finish_break()
+    client.disconnectFromServer()
+
+
+def accept_commands(server):
     while server.hasPendingConnections():
-        server.nextPendingConnection().deleteLater()
-    show_settings()
+        client = server.nextPendingConnection()
+        client.disconnected.connect(client.deleteLater)
+        client.readyRead.connect(lambda client=client: handle_command(client))
+        if client.bytesAvailable():
+            handle_command(client)
 
 
-def start_server(app):
+def start_server(app, *, skip_break):
     runtime_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.RuntimeLocation)
     if not runtime_dir:
         raise RuntimeError("No user runtime directory available")
@@ -125,6 +140,9 @@ def start_server(app):
         client = QLocalSocket()
         client.connectToServer(socket_path)
         if client.waitForConnected(500):
+            client.write(b"x" if skip_break else b"s")
+            if not client.waitForBytesWritten(500):
+                raise RuntimeError(client.errorString())
             client.disconnectFromServer()
             return None
 
@@ -134,11 +152,14 @@ def start_server(app):
         ):
             raise RuntimeError(client.errorString())
 
+        if skip_break:
+            return None
+
         QLocalServer.removeServer(socket_path)
         server = QLocalServer(app)
         if not server.listen(socket_path):
             raise RuntimeError(server.errorString())
-        server.newConnection.connect(lambda: handle_launch(server))
+        server.newConnection.connect(lambda: accept_commands(server))
         app.aboutToQuit.connect(server.close)
         return server
     finally:
@@ -152,7 +173,7 @@ if __name__ == "__main__":
     app.setDesktopFileName("breather")
     app.setQuitOnLastWindowClosed(False)
     try:
-        server = start_server(app)
+        server = start_server(app, skip_break="--skip" in sys.argv)
     except RuntimeError as error:
         sys.exit(f"breather: {error}")
     if server is None:
@@ -160,6 +181,10 @@ if __name__ == "__main__":
 
     break_timer = QTimer(app)
     break_timer.timeout.connect(update_labels)
+    idle_timer = QTimer(app)
+    idle_timer.setSingleShot(True)
+    idle_timer.setTimerType(Qt.TimerType.PreciseTimer)
+    idle_timer.timeout.connect(check_idle)
     start_work()
     if "--background" not in sys.argv:
         show_settings()
