@@ -1,11 +1,63 @@
+#!/usr/bin/env python3
+
 import argparse
 import os
 import signal
+import socket
 import sys
+import time
 from pathlib import Path
 
+
+def parse_command():
+    parser = argparse.ArgumentParser()
+    parser.color = False
+    actions = parser.add_mutually_exclusive_group()
+    for short, name, description in (
+        ("b", "background", "start without opening settings"),
+        ("s", "skip", "skip the current break"),
+        ("p", "pause", "pause or resume the work timer"),
+        ("w", "watch", "stream the time until the next break"),
+        ("r", "restart", "restart breather and open settings"),
+        ("q", "stop", "stop breather"),
+    ):
+        actions.add_argument(f"-{short}", f"--{name}", dest="command",
+                             action="store_const", const=name, help=description)
+    args, qt_args = parser.parse_known_args()
+    return args.command or "settings", [sys.argv[0], *qt_args]
+
+
+def run_client(command):
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/runtime-{os.getuid()}"
+    path = os.path.join(runtime_dir, "breather.sock")
+    while True:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.connect(path)
+                client.sendall(f"{command}\n".encode())
+                if command == "pause":
+                    return
+                with client.makefile(encoding="utf-8") as stream:
+                    for line in stream:
+                        print(line, end="", flush=True)
+        except (FileNotFoundError, ConnectionError):
+            if command == "pause":
+                return
+        print("", flush=True)
+        time.sleep(2)
+
+
+# Keep the bar client independent of Qt and the display server.
+if __name__ == "__main__":
+    command, qt_args = parse_command()
+    if command in ("watch", "pause"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+        run_client(command)
+        sys.exit(0)
+
+
 from PyQt6.QtWidgets import QApplication, QLabel, QWidget, QVBoxLayout
-from PyQt6.QtCore import QLockFile, QStandardPaths, QTimer, Qt
+from PyQt6.QtCore import QElapsedTimer, QLockFile, QStandardPaths, QTimer, Qt
 from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 
@@ -15,7 +67,10 @@ from settings_window import SettingsWindow
 from timer import format_time
 
 RESTART_EXIT_CODE = 10
+watchers = set()
+paused_ms = None
 seconds_left = 0
+extra_time = QElapsedTimer()
 break_windows = []
 settings_window = None
 
@@ -55,12 +110,37 @@ def create_break_window(screen):
 
 
 def start_work():
-    work_seconds = load_settings()["work_seconds"]
-    QTimer.singleShot(work_seconds * 1000, Qt.TimerType.PreciseTimer, show_reminder)
+    work_timer.start(load_settings()["work_seconds"] * 1000)
+    publish_time()
+
+
+def toggle_pause():
+    global paused_ms
+    if paused_ms is not None:
+        work_timer.start(paused_ms)
+        paused_ms = None
+    elif work_timer.isActive():
+        paused_ms = work_timer.remainingTime()
+        work_timer.stop()
+    publish_time()
+
+
+def publish_time():
+    watch_timer.stop()
+    if not watchers:
+        return
+    remaining = paused_ms if paused_ms is not None else max(0, work_timer.remainingTime())
+    message = f"{format_time((remaining + 999) // 1000)}\n".encode()
+    for client in watchers.copy():
+        if client.bytesToWrite() == 0:
+            client.write(message)
+    if work_timer.isActive() and remaining > 1000:
+        watch_timer.start(remaining % 1000 or 1000)
 
 
 def show_reminder():
     global seconds_left, settings
+    publish_time()
     settings = load_settings()
     seconds_left = settings["break_seconds"]
     for screen in app.screens():
@@ -69,6 +149,10 @@ def show_reminder():
 
 
 def check_idle():
+    if seconds_left == 0:
+        check_return()
+        return
+
     try:
         if idle_milliseconds() < settings["idle_seconds"] * 1000:
             idle_timer.start(250)
@@ -77,6 +161,24 @@ def check_idle():
         print(f"{error}. Starting break without idle detection.", file=sys.stderr)
 
     break_timer.start(1000)
+
+
+def check_return():
+    elapsed_ms = extra_time.elapsed()
+    try:
+        # A shorter idle interval means input occurred after the countdown ended.
+        if idle_milliseconds() < elapsed_ms:
+            finish_break()
+            return
+    except OSError as error:
+        print(f"{error}. Ending break.", file=sys.stderr)
+        finish_break()
+        return
+
+    seconds = elapsed_ms // 1000
+    for _, time_label in break_windows:
+        time_label.setText(format_time(seconds))
+    idle_timer.start(100)
 
 
 def finish_break():
@@ -94,8 +196,9 @@ def update_labels():
     global seconds_left
     seconds_left -= 1
     if seconds_left == 0:
-        finish_break()
-        return
+        break_timer.stop()
+        extra_time.start()
+        idle_timer.start(100)
 
     for _, time_label in break_windows:
         time_label.setText(format_time(seconds_left))
@@ -110,31 +213,22 @@ def show_settings():
     settings_window.activateWindow()
 
 
-def parse_command():
-    parser = argparse.ArgumentParser()
-    parser.color = False
-    actions = parser.add_mutually_exclusive_group()
-    actions.add_argument("-b", "--background", dest="command", action="store_const",
-                         const="background", help="start without opening settings")
-    actions.add_argument("-s", "--skip", dest="command", action="store_const",
-                         const="skip", help="skip the current break")
-    actions.add_argument("-r", "--restart", dest="command", action="store_const",
-                         const="restart", help="restart breather and open settings")
-    actions.add_argument("-q", "--stop", dest="command", action="store_const",
-                         const="stop", help="stop breather")
-    args, qt_args = parser.parse_known_args()
-    return args.command or "settings", [sys.argv[0], *qt_args]
-
-
 def handle_command(client):
     if not client.canReadLine():
         return
     command = bytes(client.readLine()).strip()
+    if command == b"watch":
+        watchers.add(client)
+        client.disconnected.connect(lambda: watchers.discard(client))
+        publish_time()
+        return
     client.disconnectFromServer()
     if command == b"settings":
         show_settings()
     elif command == b"skip":
         finish_break()
+    elif command == b"pause":
+        toggle_pause()
     elif command == b"stop":
         app.quit()
     elif command == b"restart":
@@ -193,7 +287,6 @@ def start_server(app, command):
 
 if __name__ == "__main__":
     signal.signal(signal.SIGINT, signal.SIG_DFL)
-    command, qt_args = parse_command()
     app = QApplication(qt_args)
     app.setApplicationName("breather")
     app.setDesktopFileName("breather")
@@ -205,7 +298,16 @@ if __name__ == "__main__":
     if server is None:
         sys.exit(0)
 
+    work_timer = QTimer(app)
+    work_timer.setTimerType(Qt.TimerType.PreciseTimer)
+    work_timer.setSingleShot(True)
+    work_timer.timeout.connect(show_reminder)
+    watch_timer = QTimer(app)
+    watch_timer.setTimerType(Qt.TimerType.PreciseTimer)
+    watch_timer.setSingleShot(True)
+    watch_timer.timeout.connect(publish_time)
     break_timer = QTimer(app)
+    break_timer.setTimerType(Qt.TimerType.PreciseTimer)
     break_timer.timeout.connect(update_labels)
     idle_timer = QTimer(app)
     idle_timer.setSingleShot(True)

@@ -6,7 +6,7 @@ from tempfile import NamedTemporaryFile
 config_file = Path.home() / ".config" / "breather" / "settings.json"
 default_settings = {
     "work_seconds": 2400,
-    "break_seconds": 180,
+    "break_seconds": 120,
     "idle_seconds": 2,
     "dim_percent": 60,
 }
