@@ -1,3 +1,5 @@
+import argparse
+import os
 import signal
 import sys
 from pathlib import Path
@@ -12,6 +14,7 @@ from idle_time import idle_milliseconds
 from settings_window import SettingsWindow
 from timer import format_time
 
+RESTART_EXIT_CODE = 10
 seconds_left = 0
 break_windows = []
 settings_window = None
@@ -107,13 +110,35 @@ def show_settings():
     settings_window.activateWindow()
 
 
+def parse_command():
+    parser = argparse.ArgumentParser()
+    parser.color = False
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("-b", "--background", dest="command", action="store_const",
+                         const="background", help="start without opening settings")
+    actions.add_argument("-s", "--skip", dest="command", action="store_const",
+                         const="skip", help="skip the current break")
+    actions.add_argument("-r", "--restart", dest="command", action="store_const",
+                         const="restart", help="restart breather and open settings")
+    actions.add_argument("-q", "--stop", dest="command", action="store_const",
+                         const="stop", help="stop breather")
+    args, qt_args = parser.parse_known_args()
+    return args.command or "settings", [sys.argv[0], *qt_args]
+
+
 def handle_command(client):
-    command = bytes(client.read(1))
-    if command == b"s":
-        show_settings()
-    elif command == b"x":
-        finish_break()
+    if not client.canReadLine():
+        return
+    command = bytes(client.readLine()).strip()
     client.disconnectFromServer()
+    if command == b"settings":
+        show_settings()
+    elif command == b"skip":
+        finish_break()
+    elif command == b"stop":
+        app.quit()
+    elif command == b"restart":
+        app.exit(RESTART_EXIT_CODE)
 
 
 def accept_commands(server):
@@ -125,7 +150,7 @@ def accept_commands(server):
             handle_command(client)
 
 
-def start_server(app, *, skip_break):
+def start_server(app, command):
     runtime_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.RuntimeLocation)
     if not runtime_dir:
         raise RuntimeError("No user runtime directory available")
@@ -140,8 +165,8 @@ def start_server(app, *, skip_break):
         client = QLocalSocket()
         client.connectToServer(socket_path)
         if client.waitForConnected(500):
-            client.write(b"x" if skip_break else b"s")
-            if not client.waitForBytesWritten(500):
+            client.write(f"{command}\n".encode())
+            if client.bytesToWrite() and not client.waitForBytesWritten(500):
                 raise RuntimeError(client.errorString())
             client.disconnectFromServer()
             return None
@@ -152,7 +177,7 @@ def start_server(app, *, skip_break):
         ):
             raise RuntimeError(client.errorString())
 
-        if skip_break:
+        if command in ("skip", "stop"):
             return None
 
         QLocalServer.removeServer(socket_path)
@@ -168,12 +193,13 @@ def start_server(app, *, skip_break):
 
 if __name__ == "__main__":
     signal.signal(signal.SIGINT, signal.SIG_DFL)
-    app = QApplication(sys.argv)
+    command, qt_args = parse_command()
+    app = QApplication(qt_args)
     app.setApplicationName("breather")
     app.setDesktopFileName("breather")
     app.setQuitOnLastWindowClosed(False)
     try:
-        server = start_server(app, skip_break="--skip" in sys.argv)
+        server = start_server(app, command)
     except RuntimeError as error:
         sys.exit(f"breather: {error}")
     if server is None:
@@ -186,6 +212,9 @@ if __name__ == "__main__":
     idle_timer.setTimerType(Qt.TimerType.PreciseTimer)
     idle_timer.timeout.connect(check_idle)
     start_work()
-    if "--background" not in sys.argv:
+    if command != "background":
         show_settings()
-    sys.exit(app.exec())
+    exit_code = app.exec()
+    if exit_code == RESTART_EXIT_CODE:
+        os.execv(sys.executable, [sys.executable, *qt_args])
+    sys.exit(exit_code)
