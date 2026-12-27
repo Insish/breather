@@ -97,7 +97,7 @@ def create_break_window(screen):
     window.setScreen(screen)
     window.setGeometry(screen.geometry())
 
-    title = QLabel("breather")
+    title = QLabel("AFK")
     title.setObjectName("title")
     time_label = QLabel(format_time(seconds_left))
     layout = QVBoxLayout(window)
